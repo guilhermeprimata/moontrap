@@ -56,6 +56,7 @@ static void mid_trigger_single(mtr_mid_t *m, uint8_t note, uint8_t vel, const mt
     v->hz = mtr_midi_to_hz((float)note);
     v->vel = mtr_clampf((float)vel * (1.0f / 127.0f), 0.15f, 1.0f);
     v->tine_env = 1.0f;
+    v->fb_prev = 0.0f;
 
     float atk = 0.005f, dec = 0.45f, sus = 0.45f, rel = 0.25f;
     switch (pr) {
@@ -183,23 +184,37 @@ void mtr_mid_process(mtr_mid_t *m, const mtr_track_cfg_t *cfg, float *out_l, flo
                 break;
             }
             case MTR_MID_FM_EPIANO: {
-                /* Classic 1:1 warm body + 1:14 crystalline bell attack (key-scaled to prevent aliasing) */
+                /* Authentic Yamaha DX7 E.PIANO 1 (Alg-5: Dual Detuned Carrier 1:1 warm FB + 1:14 velocity tine!) */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
+                v->ph2 += dt * 1.0023f; if (v->ph2 >= 1.0f) v->ph2 -= 1.0f; /* +-4c DX7 chorus shimmer */
                 v->mod_ph += dt * 14.0f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
-                float key_scale = mtr_clampf(1.0f - dt * 12.0f, 0.15f, 1.0f);
-                float idx = (0.18f + 0.45f * col_n) * v->tine_env * key_scale;
-                float p_mod = v->ph1 + idx * mtr_sin_phase(v->mod_ph);
-                p_mod -= (float)(int)p_mod;
-                if (p_mod < 0.0f) p_mod += 1.0f;
-                s = mtr_sin_phase(p_mod);
+                float ks = mtr_clampf(1.0f - dt * 14.0f, 0.08f, 1.0f);
+                /* Pair A: warm Rhodes-like body via 1:1 gentle self-feedback */
+                float bp = v->ph1 + (0.10f + 0.22f * col_n * v->vel) * v->fb_prev;
+                bp -= (float)(int)bp; if (bp < 0.0f) bp += 1.0f;
+                float body = mtr_sin_phase(bp);
+                v->fb_prev = 0.5f * (v->fb_prev + body);
+                /* Pair B: crystalline 1:14 DX7 tine transient */
+                float idx = (0.16f + 0.42f * col_n) * v->tine_env * v->vel * ks;
+                float tp = v->ph2 + idx * mtr_sin_phase(v->mod_ph);
+                tp -= (float)(int)tp; if (tp < 0.0f) tp += 1.0f;
+                s = 0.62f * body + 0.44f * mtr_sin_phase(tp);
                 v->tine_env *= tine_mul;
                 break;
             }
             case MTR_MID_WEST_BRASS: {
-                float det = 1.004f + 0.006f * mod_n;
+                /* Authentic Yamaha DX7 BRASS 1: 1:1 modulator w/ self-feedback -> detuned dual carriers! */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
-                v->ph2 += dt * det; if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
-                s = 0.5f * ((2.0f * v->ph1 - 1.0f) + (2.0f * v->ph2 - 1.0f));
+                v->ph2 += dt * (1.0032f + 0.003f * mod_n); if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
+                float mp = v->ph1 + 0.34f * v->fb_prev;
+                mp -= (float)(int)mp; if (mp < 0.0f) mp += 1.0f;
+                float ms = mtr_sin_phase(mp);
+                v->fb_prev = 0.5f * (v->fb_prev + ms);
+                float ks = mtr_clampf(1.0f - dt * 10.0f, 0.12f, 1.0f);
+                float idx = (0.28f + 0.55f * col_n) * (0.25f + 0.75f * v->flt_env.val) * v->vel * ks;
+                float c1 = v->ph1 + idx * ms; c1 -= (float)(int)c1; if (c1 < 0.0f) c1 += 1.0f;
+                float c2 = v->ph2 + idx * 0.85f * ms; c2 -= (float)(int)c2; if (c2 < 0.0f) c2 += 1.0f;
+                s = 0.54f * mtr_sin_phase(c1) + 0.50f * mtr_sin_phase(c2);
                 break;
             }
             case MTR_MID_FAT_SAW: {
@@ -218,13 +233,16 @@ void mtr_mid_process(mtr_mid_t *m, const mtr_track_cfg_t *cfg, float *out_l, flo
                 s = 0.52f * mtr_sin_phase(v->ph1) + 0.30f * mtr_sin_phase(v->ph2) + 0.18f * mtr_sin_phase(v->ph3);
                 break;
             }
-            default: { /* MTR_MID_DUSTY_PLUCK */
-                float wow = 1.0f + 0.004f * mod_n * lfo;
-                v->ph1 += dt * wow; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
-                v->ph2 += dt * wow * 1.003f; if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
-                float tri = 4.0f * (v->ph1 < 0.5f ? v->ph1 : (1.0f - v->ph1)) - 1.0f;
-                float saw = 2.0f * v->ph2 - 1.0f;
-                s = 0.55f * tri + 0.45f * saw;
+            default: { /* DX7 CLAV / FM PLUCK (1:3 modulator w/ self-feedback + fast bite!) */
+                v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
+                v->mod_ph += dt * 3.0f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
+                float mp = v->mod_ph + 0.30f * v->fb_prev; mp -= (float)(int)mp; if (mp < 0.0f) mp += 1.0f;
+                float ms = mtr_sin_phase(mp); v->fb_prev = 0.5f * (v->fb_prev + ms);
+                float ks = mtr_clampf(1.0f - dt * 11.0f, 0.12f, 1.0f);
+                float idx = (0.30f + 0.72f * col_n) * v->tine_env * v->vel * ks;
+                float cp = v->ph1 + idx * ms; cp -= (float)(int)cp; if (cp < 0.0f) cp += 1.0f;
+                s = mtr_sin_phase(cp);
+                v->tine_env *= tine_mul;
                 break;
             }
             }
@@ -279,8 +297,9 @@ void mtr_hi_note_on(mtr_hi_t *h, uint8_t midi_note, uint8_t vel, bool slide, con
 {
     if (!h || !cfg || midi_note == 0u) return;
     /* Keep Hi track in crisp upper register C5..G6 (72..91) */
-    while (midi_note < 72u) midi_note = (uint8_t)(midi_note + 12u);
-    while (midi_note > 94u) midi_note = (uint8_t)(midi_note - 12u);
+    /* Warm DX7 Lead/Pluck/Bell sweet-spot register C4..G5 (60..79): zero shrill high fatigue! */
+    while (midi_note < 60u) midi_note = (uint8_t)(midi_note + 12u);
+    while (midi_note > 79u) midi_note = (uint8_t)(midi_note - 12u);
 
     uint8_t raw_p = (uint8_t)(cfg->preset % MTR_NUM_PRESETS);
     uint8_t pr    = (uint8_t)(raw_p % 6u);
@@ -307,15 +326,17 @@ void mtr_hi_note_on(mtr_hi_t *h, uint8_t midi_note, uint8_t vel, bool slide, con
     v->target_hz = hz;
     if (!legato) v->cur_hz = hz;
     v->vel = mtr_clampf((float)vel * (1.0f / 127.0f), 0.15f, 1.0f);
+    v->hi_tine_env = 1.0f;
+    v->hi_fb_prev = 0.0f;
 
     float atk = 0.005f, dec = 0.35f, sus = 0.30f, rel = 0.25f;
     switch (pr) {
-    case MTR_HI_GFUNK_WHISTLE: atk = 0.008f; dec = 0.20f; sus = 0.85f; rel = 0.12f + 0.20f * dec_n; break;
-    case MTR_HI_DREAM_PAD:     atk = 0.18f + 0.35f * dec_n; dec = 0.80f; sus = 0.65f; rel = 0.55f + 0.70f * dec_n; break;
-    case MTR_HI_DARK_BELL:     atk = 0.002f; dec = 0.35f + 1.10f * dec_n; sus = 0.0f; rel = 0.25f + 0.60f * dec_n; break;
-    case MTR_HI_GLASS_PLUCK:   atk = 0.002f; dec = 0.12f + 0.35f * dec_n; sus = 0.0f; rel = 0.10f + 0.20f * dec_n; break;
-    case MTR_HI_TAPE_FLUTE:    atk = 0.045f; dec = 0.30f; sus = 0.72f; rel = 0.18f + 0.25f * dec_n; break;
-    default:                   atk = 0.003f; dec = 0.10f + 0.22f * dec_n; sus = 0.05f; rel = 0.08f + 0.12f * dec_n; break;
+    case MTR_HI_GFUNK_WHISTLE: atk = 0.003f; dec = 0.20f + 0.32f * dec_n; sus = 0.10f; rel = 0.12f + 0.16f * dec_n; break; /* DX7 E.Piano/Marimba Lead */
+    case MTR_HI_DREAM_PAD:     atk = 0.002f; dec = 0.24f + 0.42f * dec_n; sus = 0.00f; rel = 0.15f + 0.20f * dec_n; break; /* DX7 Vibes/Bell (NO long shrill pad!) */
+    case MTR_HI_DARK_BELL:     atk = 0.002f; dec = 0.22f + 0.48f * dec_n; sus = 0.00f; rel = 0.16f + 0.22f * dec_n; break; /* DX7 Tubular Bell */
+    case MTR_HI_GLASS_PLUCK:   atk = 0.0015f; dec = 0.12f + 0.28f * dec_n; sus = 0.00f; rel = 0.10f + 0.14f * dec_n; break; /* DX7 Koto/Harp Pluck */
+    case MTR_HI_TAPE_FLUTE:    atk = 0.018f; dec = 0.22f; sus = 0.34f; rel = 0.12f + 0.16f * dec_n; break; /* DX7 Expressive Flute */
+    default:                     atk = 0.002f; dec = 0.11f + 0.22f * dec_n; sus = 0.05f; rel = 0.08f + 0.12f * dec_n; break; /* DX7 FM Brass/Clav Stab */
     }
     mtr_adsr_set(&v->amp_env, atk, dec, sus, rel, h->sr);
     mtr_adsr_set(&v->flt_env, atk, dec * 0.75f, 0.20f, rel, h->sr);
@@ -359,7 +380,7 @@ void mtr_hi_process(mtr_hi_t *h, const mtr_track_cfg_t *cfg, float *out_l, float
     float air_n = (float)cfg->p[3] * 0.01f;
     float inv_sr = 1.0f / h->sr;
 
-    float base_fc = 900.0f + cut_n * cut_n * 9500.0f;
+    float base_fc = 820.0f + cut_n * cut_n * 5800.0f; /* Warm DX7 sweet-spot ceiling */
     float glide_s = 0.012f + 0.160f * gld_n;
     float glide_c = 1.0f - expf(-1.0f / (glide_s * h->sr));
     float vib_inc = ((pr == MTR_HI_TAPE_FLUTE) ? 5.2f : 5.6f) * inv_sr;
@@ -391,53 +412,78 @@ void mtr_hi_process(mtr_hi_t *h, const mtr_track_cfg_t *cfg, float *out_l, float
 
             switch (pr) {
             case MTR_HI_GFUNK_WHISTLE: {
-                /* Classic West Coast G-Funk sine/triangle + filtered saw whistle lead */
+                /* DX7 E.PIANO 1 / MARIMBA LEAD: 1:1 warm body + 1:4 / 1:14 crisp velocity tine */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
-                float tri = 4.0f * (v->ph1 < 0.5f ? v->ph1 : (1.0f - v->ph1)) - 1.0f;
-                float saw = 2.0f * v->ph1 - 1.0f;
-                s = mtr_sin_phase(v->ph1) * 0.45f + tri * 0.35f + saw * (0.20f + 0.25f * air_n);
+                v->ph2 += dt * 1.0022f; if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
+                v->mod_ph += dt * 4.0f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
+                float ks = mtr_clampf(1.0f - dt * 11.0f, 0.08f, 1.0f);
+                float idx = (0.18f + 0.48f * air_n) * v->hi_tine_env * v->vel * ks;
+                float p1 = v->ph1 + 0.12f * v->hi_fb_prev; p1 -= (float)(int)p1; if (p1 < 0.0f) p1 += 1.0f;
+                float b1 = mtr_sin_phase(p1); v->hi_fb_prev = 0.5f * (v->hi_fb_prev + b1);
+                float p2 = v->ph2 + idx * mtr_sin_phase(v->mod_ph); p2 -= (float)(int)p2; if (p2 < 0.0f) p2 += 1.0f;
+                s = 0.58f * b1 + 0.46f * mtr_sin_phase(p2);
+                v->hi_tine_env *= 0.9988f;
                 break;
             }
             case MTR_HI_DREAM_PAD: {
+                /* DX7 VIBRAPHONE / WARM FM BELL (replaces harsh shrill high pad!) */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
-                v->ph2 += dt * 1.008f; if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
-                float saw = 0.5f * ((2.0f * v->ph1 - 1.0f) + (2.0f * v->ph2 - 1.0f));
-                float tri = 4.0f * (v->ph1 < 0.5f ? v->ph1 : (1.0f - v->ph1)) - 1.0f;
-                s = saw * 0.55f + tri * 0.35f + noise * (0.04f + 0.10f * air_n);
+                v->ph2 += dt * 1.0030f; if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
+                v->mod_ph += dt * 3.0f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
+                float ks = mtr_clampf(1.0f - dt * 12.0f, 0.08f, 1.0f);
+                float idx = (0.14f + 0.36f * air_n) * fenv * v->vel * ks;
+                float p1 = v->ph1 + idx * mtr_sin_phase(v->mod_ph); p1 -= (float)(int)p1; if (p1 < 0.0f) p1 += 1.0f;
+                float trem = 0.86f + 0.14f * vib;
+                s = (0.62f * mtr_sin_phase(p1) + 0.38f * mtr_sin_phase(v->ph2)) * trem;
                 break;
             }
             case MTR_HI_DARK_BELL: {
-                /* Chowning inharmonic 1:3.51 bell with key-scaling against aliasing */
+                /* Authentic DX7 TUBULAR BELLS: Chowning 1:3.50 + warm 1:1 fundamental + self-FB */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
-                v->mod_ph += dt * 3.51f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
-                float ks = mtr_clampf(1.0f - dt * 6.0f, 0.12f, 1.0f);
-                float idx = (0.22f + 0.55f * air_n) * fenv * ks;
-                float pm = v->ph1 + idx * mtr_sin_phase(v->mod_ph);
-                pm -= (float)(int)pm; if (pm < 0.0f) pm += 1.0f;
-                s = mtr_sin_phase(pm);
+                v->mod_ph += dt * 3.50f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
+                float ks = mtr_clampf(1.0f - dt * 10.0f, 0.10f, 1.0f);
+                float mp = v->mod_ph + 0.18f * v->hi_fb_prev; mp -= (float)(int)mp; if (mp < 0.0f) mp += 1.0f;
+                float ms = mtr_sin_phase(mp); v->hi_fb_prev = 0.5f * (v->hi_fb_prev + ms);
+                float idx = (0.24f + 0.54f * air_n) * fenv * v->vel * ks;
+                float pm = v->ph1 + idx * ms; pm -= (float)(int)pm; if (pm < 0.0f) pm += 1.0f;
+                s = 0.72f * mtr_sin_phase(pm) + 0.30f * mtr_sin_phase(v->ph1);
                 break;
             }
             case MTR_HI_GLASS_PLUCK: {
+                /* Authentic DX7 KOTO / HARP PLUCK: 1:2.01 self-FB transient snap -> silky sine tail */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
                 v->mod_ph += dt * 2.01f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
-                float ks = mtr_clampf(1.0f - dt * 5.0f, 0.15f, 1.0f);
-                float idx = (0.18f + 0.45f * air_n) * fenv * ks;
-                float pm = v->ph1 + idx * mtr_sin_phase(v->mod_ph);
-                pm -= (float)(int)pm; if (pm < 0.0f) pm += 1.0f;
+                float ks = mtr_clampf(1.0f - dt * 11.0f, 0.10f, 1.0f);
+                float mp = v->mod_ph + 0.34f * v->hi_fb_prev; mp -= (float)(int)mp; if (mp < 0.0f) mp += 1.0f;
+                float ms = mtr_sin_phase(mp); v->hi_fb_prev = 0.5f * (v->hi_fb_prev + ms);
+                float idx = (0.26f + 0.62f * air_n) * v->hi_tine_env * v->vel * ks;
+                float pm = v->ph1 + idx * ms; pm -= (float)(int)pm; if (pm < 0.0f) pm += 1.0f;
                 s = mtr_sin_phase(pm);
+                v->hi_tine_env *= 0.9982f;
                 break;
             }
             case MTR_HI_TAPE_FLUTE: {
+                /* Authentic DX7 FLUTE 1: 1:2 mellow FM + chiff breath transient only on attack! */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
-                v->ph2 += dt * 2.0f; if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
-                s = 0.72f * mtr_sin_phase(v->ph1) + 0.18f * mtr_sin_phase(v->ph2) + noise * (0.06f + 0.14f * air_n);
+                v->mod_ph += dt * 2.0f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
+                float ks = mtr_clampf(1.0f - dt * 10.0f, 0.12f, 1.0f);
+                float idx = (0.10f + 0.24f * air_n) * (0.35f + 0.65f * fenv) * ks;
+                float pm = v->ph1 + idx * mtr_sin_phase(v->mod_ph); pm -= (float)(int)pm; if (pm < 0.0f) pm += 1.0f;
+                float chiff = noise * v->hi_tine_env * (0.08f + 0.12f * air_n);
+                s = 0.85f * mtr_sin_phase(pm) + chiff;
+                v->hi_tine_env *= 0.9975f;
                 break;
             }
-            default: { /* MTR_HI_RAGGA_STAB */
+            default: { /* DX7 FM BRASS / CLAV / KALIMBA STAB (1:1 self-FB punch, crisp decay!) */
                 v->ph1 += dt; if (v->ph1 >= 1.0f) v->ph1 -= 1.0f;
-                float pls = (v->ph1 < 0.32f) ? 0.8f : -0.8f;
-                float saw = 2.0f * v->ph1 - 1.0f;
-                s = 0.55f * pls + 0.45f * saw;
+                v->mod_ph += dt * 1.0f; if (v->mod_ph >= 1.0f) v->mod_ph -= 1.0f;
+                float mp = v->mod_ph + 0.40f * v->hi_fb_prev; mp -= (float)(int)mp; if (mp < 0.0f) mp += 1.0f;
+                float ms = mtr_sin_phase(mp); v->hi_fb_prev = 0.5f * (v->hi_fb_prev + ms);
+                float ks = mtr_clampf(1.0f - dt * 10.0f, 0.12f, 1.0f);
+                float idx = (0.28f + 0.65f * air_n) * v->hi_tine_env * v->vel * ks;
+                float pm = v->ph1 + idx * ms; pm -= (float)(int)pm; if (pm < 0.0f) pm += 1.0f;
+                s = mtr_sin_phase(pm);
+                v->hi_tine_env *= 0.9986f;
                 break;
             }
             }
