@@ -1,0 +1,13 @@
+MOONTRAP — Generative 4-Track Hip-Hop Groovebox Firmware for M-VAVE FM-1
+Copyright (C) 2026 Projeto Primata AudioTech
+Licensed under the GNU General Public License v3.0 (see LICENSE).
+
+Third-Party Components:
+- felucca-bsp (https://github.com/hugelton/felucca-bsp)
+  Copyright (C) Leo Kuroshita / Hügelton Instruments and contributors
+  Licensed under the Mozilla Public License 2.0 (MPL-2.0).
+  Included as an unmodified git submodule in third_party/felucca-bsp.
+
+Disclaimer:
+MOONTRAP is an independent open-source project and is not affiliated with,
+endorsed by, or sponsored by M-VAVE, Roland, Akai, Microsoft, or any artist estate.

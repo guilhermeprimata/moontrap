@@ -1,0 +1,119 @@
+name: MOONTRAP CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-c11-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gcc
+      - name: Build & Test with ASan + UBSan
+        run: |
+          cmake -B build/asan -G Ninja -DMTR_ENABLE_SANITIZERS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/asan
+          ctest --test-dir build/asan --output-on-failure
+      - name: Run offline verification & WAV renders
+        run: |
+          mkdir -p out/verify_moontrap
+          ./build/asan/tools/mtr_verify out/verify_moontrap
+
+  fm1-firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y curl xz-utils python3 git gcc
+      - name: Cache JieLi toolchain & AC79 SDK
+        id: jieli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.jieli
+          key: jieli-pi32v2-ac79-v1
+      - name: Fetch JieLi pi32v2 Linux x86-64 toolchain
+        if: steps.jieli-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.jieli"
+          if [ ! -x "$HOME/.jieli/toolchain/pi32v2/bin/clang" ]; then
+            curl -fL --retry 4 https://pkgman.jieliapp.com/s/linux-toolchain | tar -xJ -C "$HOME/.jieli"
+            DIR=$(find "$HOME/.jieli" -maxdepth 1 -type d -name 'jieli-linux-toolchains-*' | head -n 1)
+            ln -sfn "$DIR" "$HOME/.jieli/toolchain"
+          fi
+      - name: Fetch JieLi AC79 SDK (Apache-2.0 boot/cfg blobs)
+        if: steps.jieli-cache.outputs.cache-hit != 'true'
+        run: |
+          git config --global http.version HTTP/1.1
+          git config --global http.postBuffer 524288000
+          for attempt in 1 2 3 4; do
+            rm -rf "$HOME/.jieli/ac79-sdk"
+            if bash third_party/felucca-bsp/tools/get_sdk.sh "$HOME/.jieli/ac79-sdk"; then
+              break
+            fi
+            sleep 5
+          done
+          test -f "$HOME/.jieli/ac79-sdk/cpu/wl82/tools/uboot.boot"
+      - name: Cross-compile MOONTRAP FM-1 firmware (.fwsc, FM-1_713)
+        run: |
+          export JIELI_TOOLCHAIN="$HOME/.jieli/toolchain"
+          export AC79_SDK="$HOME/.jieli/ac79-sdk"
+          sh platform/fm1/build_fm1_app.sh
+      - name: Verify moontrap.fwsc against real felucca-bsp chip/ota.c ota_stage()
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Wno-unused-function -Ithird_party/felucca-bsp/chip \
+            tools/verify_fwsc_ota.c -o build/verify_fwsc_ota
+          ./build/verify_fwsc_ota build/moontrap.fwsc
+      - name: Audit moontrap.elf for pi32v2 mul64+ld16 hazard
+        run: |
+          "$HOME/.jieli/toolchain/common/bin/objdump" -d -mcpu=r3 build/fm1/moontrap.elf | python3 -c '
+          import re, sys
+          fn, mul64, ld16, hits = "<init>", 0, 0, []
+          for ln in sys.stdin:
+              m = re.match(r"^[0-9a-f]+ <([^>]+)>:", ln)
+              if m:
+                  if mul64 and ld16: hits.append((fn, mul64, ld16))
+                  fn, mul64, ld16 = m.group(1), 0, 0
+              elif re.search(r"r\d+_r\d+\s*=\s*r\d+\s*\*\s*r\d+", ln): mul64 += 1
+              elif re.search(r"\bh\[", ln): ld16 += 1
+          if mul64 and ld16: hits.append((fn, mul64, ld16))
+          print(f"mul64+ld16 co-occurrence functions: {len(hits)}")
+          for h in hits[:20]: print(f"  {h[0]}: mul64={h[1]}, ld16={h[2]}")
+          '
+      - name: Upload moontrap.fwsc artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moontrap-fm1-firmware
+          path: |
+            build/moontrap.fwsc
+            build/moontrap.fwsc.sha256
+            build/moontrap.bin
+          if-no-files-found: error
+
+  web-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '3.1.70'
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build MOONTRAP WASM
+        run: |
+          emcmake cmake --preset web
+          cmake --build --preset web
+      - name: Upload moontrap WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moontrap-wasm
+          path: |
+            build/web/moontrap.js
+            build/web/moontrap.wasm
+          if-no-files-found: error
