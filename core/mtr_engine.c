@@ -175,16 +175,15 @@ void mtr_engine_process(mtr_engine_t *eng, float *out_lr, uint32_t frames)
         uint32_t chunk = frames - done;
         if (chunk > MTR_MAX_BLOCK_FRAMES) chunk = MTR_MAX_BLOCK_FRAMES;
 
-        /* Sub-block sample-accurate stepping: split chunk cleanly at next sequencer step edge! */
+        /* Sub-block sample-accurate stepping: split at next step OR pending microtiming/roll edge! */
         uint32_t sub = chunk;
         if (eng->seq.playing) {
             if (eng->seq.sample_in_step == 0u) {
-                /* Fire step right now at sample 0 of this sub-block */
                 mtr_seq_tick_sample(&eng->seq, &eng->project, &eng->drums, &eng->bass, &eng->mid, &eng->hi, &eng->rng);
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
-                /* Advance remaining (sub - 1) samples in step counter */
                 eng->seq.sample_in_step += (sub - 1u);
                 if (eng->seq.sample_in_step >= eng->seq.cur_step_len_samples) {
                     eng->seq.sample_in_step = 0u;
@@ -192,6 +191,7 @@ void mtr_engine_process(mtr_engine_t *eng, float *out_lr, uint32_t frames)
             } else {
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 eng->seq.sample_in_step += sub;
                 if (eng->seq.sample_in_step >= eng->seq.cur_step_len_samples) {
@@ -222,6 +222,9 @@ void mtr_engine_process(mtr_engine_t *eng, float *out_lr, uint32_t frames)
 
         mtr_mixer_fx_process(&eng->mixer, &eng->project, in_l, in_r,
                              eng->drums.kick_env_out, &out_lr[done * 2u], sub);
+        if (eng->seq.playing) {
+            mtr_seq_advance_pending(&eng->seq, &eng->project, &eng->drums, sub);
+        }
         done += sub;
     }
 }

@@ -1,4 +1,4 @@
-/* MOONTRAP Sample-Accurate 64-Step Sequencer with MPC 96-PPQN Swing & MIDI Clock */
+/* MTR Sample-Accurate 64-Step Sequencer with MPC 96-PPQN Swing, Microtiming & Sub-Step Rolls */
 #include "mtr/seq.h"
 #include <string.h>
 
@@ -22,10 +22,8 @@ void mtr_seq_init(mtr_seq_t *seq, float sr)
 void mtr_seq_sync_tempo(mtr_seq_t *seq, const mtr_project_t *proj)
 {
     if (!seq || !proj) return;
-    float bpm = mtr_clampf((float)proj->bpm, 60.0f, 170.0f);
-    /* 16th note pair = 2 sixteenth notes = 0.5 beat = 30 / bpm seconds */
+    float bpm = mtr_clampf((float)proj->bpm, 50.0f, 180.0f);
     float pair_samples = (seq->sr * 30.0f) / bpm;
-    /* Authentic MPC swing (50..75%): delays ONLY even 16th steps (indices 1, 3, 5...) */
     float sw = mtr_clampf((float)proj->swing, 50.0f, 75.0f) * 0.01f;
     uint32_t s_even = (uint32_t)(pair_samples * sw + 0.5f);
     uint32_t s_odd  = (uint32_t)(pair_samples * (1.0f - sw) + 0.5f);
@@ -44,22 +42,29 @@ void mtr_seq_start(mtr_seq_t *seq, const mtr_project_t *proj)
     seq->sample_in_step = 0u;
     seq->total_steps = 0u;
     seq->midi_clk_accum = 0u;
+    seq->pend_drum_rem = 0u;
+    seq->pend_roll_gap = 0u;
+    seq->pend_drum_mask = 0u;
+    seq->pend_roll_cnt = 0u;
     for (uint8_t t = 0u; t < MTR_NUM_TRACKS; ++t) {
         seq->step_idx[t] = 0u;
         seq->gate_rem[t] = 0u;
     }
     seq->cur_step_len_samples = seq->step_samples_even;
-    midi_tx_push(seq, 0xFAu); /* MIDI Start */
+    midi_tx_push(seq, 0xFAu);
 }
 
 void mtr_seq_stop(mtr_seq_t *seq, mtr_bass_t *bass, mtr_mid_t *mid, mtr_hi_t *hi)
 {
     if (!seq) return;
     seq->playing = false;
+    seq->pend_drum_rem = 0u;
+    seq->pend_drum_mask = 0u;
+    seq->pend_roll_cnt = 0u;
     mtr_bass_note_off(bass);
     mtr_mid_all_notes_off(mid);
     mtr_hi_all_notes_off(hi);
-    midi_tx_push(seq, 0xFCu); /* MIDI Stop */
+    midi_tx_push(seq, 0xFCu);
 }
 
 static uint8_t sanitize_len(uint8_t l)
@@ -67,6 +72,31 @@ static uint8_t sanitize_len(uint8_t l)
     if (l < 4u) return 4u;
     if (l > MTR_MAX_STEPS) return MTR_MAX_STEPS;
     return l;
+}
+
+void mtr_seq_advance_pending(mtr_seq_t *seq,
+                               const mtr_project_t *proj,
+                               mtr_drums_t *drums,
+                               uint32_t samples)
+{
+    if (!seq || !proj || !drums || seq->pend_drum_rem == 0u) return;
+    if (samples < seq->pend_drum_rem) {
+        seq->pend_drum_rem -= samples;
+        return;
+    }
+    seq->pend_drum_rem = 0u;
+    if (seq->pend_drum_mask != 0u) {
+        mtr_drums_trigger(drums, seq->pend_drum_mask, seq->pend_drum_vel, seq->pend_drum_acc,
+                            &proj->tracks[MTR_TRK_DRUMS]);
+        if (seq->pend_roll_cnt > 0u && seq->pend_roll_gap > 0u) {
+            seq->pend_roll_cnt--;
+            seq->pend_drum_rem = seq->pend_roll_gap;
+            uint8_t nv = (uint8_t)(seq->pend_drum_vel + 8u);
+            seq->pend_drum_vel = (nv > 122u) ? 122u : nv;
+        } else {
+            seq->pend_drum_mask = 0u;
+        }
+    }
 }
 
 static void fire_step(mtr_seq_t *seq,
@@ -84,8 +114,55 @@ static void fire_step(mtr_seq_t *seq,
         uint8_t len = sanitize_len(proj->tracks[MTR_TRK_DRUMS].length);
         uint8_t s = seq->step_idx[MTR_TRK_DRUMS] % len;
         const mtr_drum_step_t *ds = &sc->drums[s];
+        if (seq->pend_drum_rem > 0u && seq->pend_drum_mask != 0u) {
+            mtr_drums_trigger(drums, seq->pend_drum_mask, seq->pend_drum_vel, seq->pend_drum_acc,
+                                &proj->tracks[MTR_TRK_DRUMS]);
+            seq->pend_drum_rem = 0u;
+            seq->pend_drum_mask = 0u;
+            seq->pend_roll_cnt = 0u;
+        }
         if (ds->mask != 0u) {
-            mtr_drums_trigger(drums, ds->mask, ds->vel, ds->accent_mask, &proj->tracks[MTR_TRK_DRUMS]);
+            uint8_t roll_mode = (uint8_t)((ds->accent_mask >> 6) & 3u);
+            uint8_t clean_acc = (uint8_t)(ds->accent_mask & 0x3Fu);
+            if (roll_mode > 0u) {
+                uint8_t roll_mask = (ds->mask & (MTR_DRUM_BIT_CH | MTR_DRUM_BIT_OH))
+                                  ? (uint8_t)(ds->mask & (MTR_DRUM_BIT_CH | MTR_DRUM_BIT_OH))
+                                  : (uint8_t)(ds->mask & (MTR_DRUM_BIT_SNARE | MTR_DRUM_BIT_RIM));
+                if (roll_mask == 0u) roll_mask = ds->mask;
+                mtr_drums_trigger(drums, ds->mask, ds->vel, clean_acc, &proj->tracks[MTR_TRK_DRUMS]);
+                uint32_t gap = seq->cur_step_len_samples / (uint32_t)(roll_mode + 1u);
+                if (gap >= 32u) {
+                    seq->pend_drum_rem  = gap;
+                    seq->pend_roll_gap  = gap;
+                    seq->pend_drum_mask = roll_mask;
+                    seq->pend_drum_vel  = (ds->vel > 20u) ? (uint8_t)(ds->vel - 14u) : ds->vel;
+                    seq->pend_drum_acc  = 0u;
+                    seq->pend_roll_cnt  = (uint8_t)(roll_mode - 1u);
+                }
+            } else if (ds->micro > 0) {
+                uint8_t delay_mask = (ds->mask == MTR_DRUM_BIT_KICK)
+                                   ? MTR_DRUM_BIT_KICK
+                                   : (uint8_t)(ds->mask & (uint8_t)~MTR_DRUM_BIT_KICK);
+                uint8_t now_mask   = (uint8_t)(ds->mask & (uint8_t)~delay_mask);
+                if (now_mask != 0u) {
+                    mtr_drums_trigger(drums, now_mask, ds->vel, (uint8_t)(clean_acc & now_mask),
+                                        &proj->tracks[MTR_TRK_DRUMS]);
+                }
+                uint32_t delay_s = (uint32_t)(((uint32_t)ds->micro * seq->cur_step_len_samples) / 24u);
+                if (delay_mask != 0u && delay_s >= 16u && delay_s < seq->cur_step_len_samples) {
+                    seq->pend_drum_rem  = delay_s;
+                    seq->pend_roll_gap  = 0u;
+                    seq->pend_drum_mask = delay_mask;
+                    seq->pend_drum_vel  = ds->vel;
+                    seq->pend_drum_acc  = (uint8_t)(clean_acc & delay_mask);
+                    seq->pend_roll_cnt  = 0u;
+                } else if (delay_mask != 0u) {
+                    mtr_drums_trigger(drums, delay_mask, ds->vel, (uint8_t)(clean_acc & delay_mask),
+                                        &proj->tracks[MTR_TRK_DRUMS]);
+                }
+            } else {
+                mtr_drums_trigger(drums, ds->mask, ds->vel, clean_acc, &proj->tracks[MTR_TRK_DRUMS]);
+            }
         }
         seq->step_idx[MTR_TRK_DRUMS] = (uint8_t)((s + 1u) % len);
     }
@@ -141,7 +218,6 @@ static void fire_step(mtr_seq_t *seq,
         seq->step_idx[MTR_TRK_HI] = (uint8_t)((s + 1u) % len);
     }
 
-    /* Bar boundary -> Auto-Jam autonomous arrangement! */
     if (seq->total_steps > 0u && (seq->total_steps & 15u) == 0u && proj->auto_mode) {
         mtr_autojam_on_bar(&seq->autojam, proj, rng);
     }
@@ -151,20 +227,18 @@ static void fire_step(mtr_seq_t *seq,
 }
 
 void mtr_seq_tick_sample(mtr_seq_t *seq,
-                         mtr_project_t *proj,
-                         mtr_drums_t *drums,
-                         mtr_bass_t *bass,
-                         mtr_mid_t *mid,
-                         mtr_hi_t *hi,
-                         uint32_t *rng)
+                           mtr_project_t *proj,
+                           mtr_drums_t *drums,
+                           mtr_bass_t *bass,
+                           mtr_mid_t *mid,
+                           mtr_hi_t *hi,
+                           uint32_t *rng)
 {
     if (!seq || !seq->playing) return;
-
     if (seq->sample_in_step == 0u) {
         fire_step(seq, proj, drums, bass, mid, hi, rng);
-        midi_tx_push(seq, 0xF8u); /* 6 MIDI clocks per 16th note (first clock on step edge) */
+        midi_tx_push(seq, 0xF8u);
     }
-
     seq->sample_in_step++;
     if (seq->sample_in_step >= seq->cur_step_len_samples) {
         seq->sample_in_step = 0u;

@@ -46,9 +46,14 @@ typedef struct {
     float         rev_b3[MTR_REV_D3];
     uint16_t      rev_i0, rev_i1, rev_i2, rev_i3;
     float         rev_lp[4];
+    mtr_onepole_t rev_hp_l, rev_hp_r;
     uint8_t       rev_decim;
     float         rev_last_l, rev_last_r;
     float         rev_mix_sm;
+
+    /* Research-backed Trap Mixing DSP: Strict Mono Sub (<120 Hz) + Parallel 100-280 Hz 808 Warmth */
+    mtr_onepole_t sub_mono_hp;
+    mtr_onepole_t sub808_hp, sub808_lp;
 
     /* Master Bus Glue & Limiter */
     float         comp_env;
