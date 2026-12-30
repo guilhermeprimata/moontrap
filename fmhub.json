@@ -6,5 +6,7 @@
     "groovebox"
   ],
   "play": "https://audiotech.projetoprimata.com/moontrap/",
-  "verify": "hub-15e5cb1b"
+  "verify": "hub-15e5cb1b",
+  "image": "docs/card.png",
+  "color": "#FF5522"
 }
